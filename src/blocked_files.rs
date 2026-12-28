@@ -6,6 +6,7 @@ use gix_ignore::search::{Ignore, Match};
 use std::path::{Path, PathBuf};
 
 use crate::internalonly::expand_home;
+use crate::util::ignores_case;
 
 /// Gitignore-pattern file access blocker backed by `gix-ignore`.
 ///
@@ -31,6 +32,8 @@ pub struct BlockedFilesRule {
     root: PathBuf,
     project_search: Search,
     absolute_search: Search,
+    /// Fold when the project's disk ignores case: there `.ENV` is `.env`.
+    case: Case,
 }
 
 impl BlockedFilesRule {
@@ -77,6 +80,7 @@ impl BlockedFilesRule {
             root: project_root.to_path_buf(),
             project_search,
             absolute_search,
+            case: if ignores_case(project_root) { Case::Fold } else { Case::Sensitive },
         })
     }
 
@@ -121,7 +125,7 @@ impl BlockedFilesRule {
         // 1. Absolute search (~/$HOME-prefixed patterns) against the
         //    absolute-form bytes — works for any path on the filesystem.
         if let Some(reason) =
-            match_search(&self.absolute_search, abs_form, &path_display, effective_hint)
+            match_search(&self.absolute_search, abs_form, &path_display, effective_hint, self.case)
         {
             return Some(reason);
         }
@@ -141,7 +145,7 @@ impl BlockedFilesRule {
             bytes
         };
         if let Some(reason) =
-            match_search(&self.project_search, project_bytes, &path_display, effective_hint)
+            match_search(&self.project_search, project_bytes, &path_display, effective_hint, self.case)
         {
             return Some(reason);
         }
@@ -172,12 +176,13 @@ fn match_search(
     path_bytes: &[u8],
     path_display: &str,
     leaf_is_dir: Option<bool>,
+    case: Case,
 ) -> Option<String> {
     if path_bytes.is_empty() {
         return None;
     }
     // Test the full path first, honouring the leaf dir hint.
-    if let Some(reason) = try_match(search, path_bytes, leaf_is_dir, path_display) {
+    if let Some(reason) = try_match(search, path_bytes, leaf_is_dir, path_display, case) {
         return Some(reason);
     }
     // Walk parents as directories.
@@ -187,7 +192,7 @@ fn match_search(
         if cur.is_empty() {
             break;
         }
-        if let Some(reason) = try_match(search, cur, Some(true), path_display) {
+        if let Some(reason) = try_match(search, cur, Some(true), path_display, case) {
             return Some(reason);
         }
     }
@@ -199,9 +204,10 @@ fn try_match(
     path_bytes: &[u8],
     is_dir: Option<bool>,
     path_display: &str,
+    case: Case,
 ) -> Option<String> {
     let bs = BStr::new(path_bytes);
-    let m: Match<'_> = search.pattern_matching_relative_path(bs, is_dir, Case::Sensitive)?;
+    let m: Match<'_> = search.pattern_matching_relative_path(bs, is_dir, case)?;
     if m.pattern.is_negative() {
         log::debug!(
             "blocked_files: '{}' matched negation pattern '{}', allowing",

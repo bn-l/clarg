@@ -6,6 +6,7 @@ use crate::blocked_commands::BlockedCommandsRule;
 use crate::broad_search::{BroadSearchRule, glob_tool_root};
 use crate::blocked_files::BlockedFilesRule;
 use crate::config::Config;
+use crate::glob_expand::expand_glob;
 use crate::hook_input::HookInput;
 use crate::internalonly::{
     check_path_containment, resolve_literal_target, resolve_project_root, resolve_target,
@@ -218,7 +219,18 @@ impl RuleSet {
         log::debug!("bash: starting directory {}", base.display());
 
         // Single extraction pass — used by system_paths, internal-only, and blocked-files checks
-        let paths = bash_analyzer::extract_paths_from(command, Some(&base));
+        let mut paths = bash_analyzer::extract_paths_from(command, Some(&base));
+        // Check what each glob matches too: `cat .e*` opens `.env`.
+        let matches: Vec<ExtractedPath> = paths
+            .iter()
+            .filter(|ep| ep.unquoted_glob && !ep.context.is_inline_code())
+            .flat_map(|ep| {
+                expand_glob(&resolve_ep(ep, &base))
+                    .into_iter()
+                    .map(|p| ExtractedPath::new(p.to_string_lossy(), ep.context.clone()))
+            })
+            .collect();
+        paths.extend(matches);
         log::debug!("bash: extracted {} paths from command", paths.len());
         for ep in &paths {
             log::debug!("bash:   path='{}' context={:?}", ep.raw, ep.context);
@@ -244,7 +256,11 @@ impl RuleSet {
                     continue;
                 }
                 let resolved = resolve_ep(ep, &base);
-                if let Some(reason) = rule.check_with_glob(&resolved, ep.unquoted_glob) {
+                let denied = match ep.context {
+                    PathContext::ExistenceCheck => rule.check_existence(&resolved, ep.unquoted_glob),
+                    _ => rule.check_with_glob(&resolved, ep.unquoted_glob),
+                };
+                if let Some(reason) = denied {
                     return Verdict::Deny(reason);
                 }
             }

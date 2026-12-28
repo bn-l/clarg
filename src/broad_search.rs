@@ -7,11 +7,13 @@
 use crate::bash_analyzer::{ExtractedPath, PathContext};
 use eyre::{Result, bail};
 use crate::system_paths::contains_glob_meta;
+use crate::util::{ignores_case, path_starts_with};
 use std::path::{Component, Path, PathBuf};
 
 pub struct BroadSearchRule {
     /// `$HOME`, plus its canonical form when that differs.
     homes: Vec<PathBuf>,
+    ignore_case: bool,
 }
 
 impl BroadSearchRule {
@@ -32,12 +34,12 @@ impl BroadSearchRule {
         {
             homes.push(canonical);
         }
-        Ok(Self { homes })
+        Ok(Self { ignore_case: ignores_case(&home), homes })
     }
 
     /// Is `path` the home folder or an ancestor of it (`/Users`, `/`)?
     pub fn is_home_or_above(&self, path: &Path) -> bool {
-        self.homes.iter().any(|home| home.starts_with(path))
+        self.homes.iter().any(|home| path_starts_with(home, path, self.ignore_case))
     }
 
     /// Check one extracted Bash path (already resolved).
@@ -81,9 +83,14 @@ impl BroadSearchRule {
         })
     }
 
+    fn is_home(&self, path: &Path) -> bool {
+        self.is_home_or_above(path)
+            && self.homes.iter().any(|home| path_starts_with(path, home, self.ignore_case))
+    }
+
     /// Messages are read by the agent, so they name the *user's* folder.
     fn describe(&self, path: &Path) -> &'static str {
-        if self.homes.iter().any(|h| h == path) {
+        if self.is_home(path) {
             "the user's home folder"
         } else {
             "a folder above the user's home folder"
@@ -91,7 +98,7 @@ impl BroadSearchRule {
     }
 
     fn display(&self, path: &Path) -> String {
-        if self.homes.iter().any(|h| h == path) {
+        if self.is_home(path) {
             "~".to_string()
         } else {
             path.display().to_string()

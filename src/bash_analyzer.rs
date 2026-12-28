@@ -1,3 +1,6 @@
+use crate::command_args::{
+    awk_args, calculator_args, container_args, file_url_path, gh_args, git_args, kubectl_args, ssh_args,
+};
 use crate::internalonly::{
     check_path_containment, is_valid_login_name, resolve_literal_target, resolve_target,
     tilde_user_home,
@@ -37,6 +40,12 @@ const SEARCH_ARG_FLAGS: &[&str] = &[
     "--exec-batch", "-x",
 ];
 
+/// `find` tests whose value is a pattern matched against names.
+const FIND_PATTERN_TESTS: &[&str] = &[
+    "-path", "-ipath", "-wholename", "-iwholename", "-name", "-iname", "-lname", "-ilname",
+    "-regex", "-iregex",
+];
+
 /// Execute-like commands where the first non-flag argument is a file to run.
 const EXEC_COMMANDS: &[&str] = &[
     "python", "python3", "node", "ruby", "perl", "lua", "php",
@@ -54,6 +63,11 @@ const DOWNLOAD_COMMANDS: &[&str] = &["curl", "wget"];
 /// Regex to extract absolute paths and home paths from the inline-code scan surface.
 static PATH_IN_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:/[a-zA-Z0-9_.@-][a-zA-Z0-9_.@/-]*|~/[a-zA-Z0-9_.@/-]+|\$HOME/[a-zA-Z0-9_.@/-]+)"#).unwrap()
+});
+
+/// A whole string literal that could be a relative file name (`".env"`).
+static NAME_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"'([\w.@-][\w.@/-]*)'|"([\w.@-][\w.@/-]*)"|`([\w.@-][\w.@/-]*)`"#).unwrap()
 });
 
 // ============================================================================
@@ -86,7 +100,7 @@ impl ExtractedPath {
 /// Context for how a path was referenced in a command.
 #[derive(Debug, Clone)]
 pub enum PathContext {
-    /// Shell output redirection (>, >>, 2>, &>)
+    /// Shell redirection to or from a file (>, >>, 2>, &>, <, <>)
     Redirection,
     /// Explicit cd target
     CdTarget,
@@ -133,6 +147,9 @@ pub enum PathContext {
     SedFile,
     /// Path argument to dd (if=, of=)
     DdPath,
+    /// Path only tested for existence (`which X`, `[ -f X ]`), never
+    /// read, written or listed. Exempt from `no_system_dirs`.
+    ExistenceCheck,
     /// Path-like argument to an unrecognized command
     UnknownCommandArg,
     /// A directory a search or listing walks (`rg foo DIR`, `fd x DIR`,
@@ -153,6 +170,11 @@ impl PathContext {
             // InlineCodeRef / InlineCodeExecution have custom messaging
             _ => "path",
         }
+    }
+
+    /// Does this come from interpreter code rather than a shell word?
+    pub fn is_inline_code(&self) -> bool {
+        matches!(self, PathContext::InlineCodeRef { .. } | PathContext::InlineCodeExecution { .. })
     }
 
     /// Does this context imply the referenced target is a directory?
@@ -250,6 +272,16 @@ fn extract_inline_code_refs(code_arg: &str, interpreter: &str) -> Vec<String> {
 
     for mat in PATH_IN_CODE_RE.find_iter(&scan_surface) {
         refs.push(widen_to_token(&scan_surface, mat.start(), mat.end()));
+    }
+
+    // Relative names matter to `block_access_to`: `open(".env")`.
+    for captures in NAME_LITERAL_RE.captures_iter(&scan_surface) {
+        if let Some(name) = captures.iter().skip(1).flatten().next().map(|m| m.as_str())
+            && name.contains(|c: char| c.is_alphanumeric())
+            && !refs.iter().any(|r| r == name)
+        {
+            refs.push(name.to_string());
+        }
     }
 
     // PATH_IN_CODE_RE requires a character after `/`, so preserve the
@@ -801,8 +833,8 @@ fn skip_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
 // copies them through as regular characters; the brace expander (which
 // only recognizes literal ASCII `{`/`}`/`,`) ignores them.
 
-const SENTINEL_LBRACE: char = '\u{E000}';
-const SENTINEL_RBRACE: char = '\u{E001}';
+pub(crate) const SENTINEL_LBRACE: char = '\u{E000}';
+pub(crate) const SENTINEL_RBRACE: char = '\u{E001}';
 const SENTINEL_COMMA: char = '\u{E002}';
 pub(crate) const SENTINEL_STAR: char = '\u{E003}';
 pub(crate) const SENTINEL_QUESTION: char = '\u{E004}';
@@ -1195,38 +1227,94 @@ fn walk(command: &str, ex: &mut Extraction, depth: usize, state: &mut ShellState
     // piped at the closing keyword (`done | xargs rm`), which we only see
     // later, so text inside them is treated as possibly feeding arguments.
     let mut compound_depth = 0usize;
+    // State to restore when each open `( … )` ends, and for each open
+    // `case` how many were open when it started.
+    let mut subshells: Vec<ShellState> = Vec::new();
+    let mut cases: Vec<usize> = Vec::new();
     for (sub_cmd, sep) in split_shell_operators_with_ops(&masked) {
         let sub_cmd = sub_cmd.trim();
         if sub_cmd.is_empty() {
             continue;
         }
-        let (opens, closes) = compound_boundaries(sub_cmd);
-        let inside = compound_depth > 0 || (opens && !closes);
-        compound_depth = (compound_depth + opens as usize).saturating_sub(closes as usize);
-        let feeds = feeds_args || sep == Separator::Pipe || inside;
         // Substitutions run before the command, in a subshell.
         for idx in placeholder_indices(sub_cmd) {
             if let Some(body) = ex.substitutions.get_mut(idx).and_then(Option::take) {
                 walk(&body, ex, depth + 1, &mut state.clone(), true);
             }
         }
-        // Redirection targets (quote-aware; `> "/tmp/out.txt"` etc.).
+        let groups = blank_group_parens(&blank_arithmetic(sub_cmd));
+        let sub_cmd = groups.text.trim();
+
+        let words: Vec<&str> = sub_cmd.split_whitespace().collect();
+        let first = words.first().copied().unwrap_or("");
+        let (skip, mut opens) = leading_syntax(&words);
+        let mut closes = matches!(first, "}" | "fi" | "done" | "esac") as usize;
+        if first == "esac" && let Some(base) = cases.pop() {
+            subshells.truncate(base);
+        }
+        if words.get(skip) == Some(&"case") {
+            cases.push(subshells.len());
+        }
+        subshells.extend(std::iter::repeat_n(&*state, groups.opened).cloned());
+        // In a `case` arm, an extra `)` ends the pattern, not a subshell.
+        let closable = subshells.len() - cases.last().map_or(0, |base| (*base).min(subshells.len()));
+        let ended = groups.closed.min(closable);
+        opens += groups.opened;
+        closes += ended;
+
+        let inside = compound_depth > 0 || opens > closes;
+        compound_depth = (compound_depth + opens).saturating_sub(closes);
+        let feeds = feeds_args || sep == Separator::Pipe || inside;
+        // Redirection targets (quote-aware; `> "/tmp/out.txt"`, `< in`).
         for r in find_redirections(sub_cmd) {
             let target = expand_vars(&r.target, state);
             emit(ex, state, target, PathContext::Redirection);
         }
         extract_paths_from_sub_command(sub_cmd, ex, depth, state, feeds);
+        for _ in 0..ended {
+            if let Some(outer) = subshells.pop() {
+                *state = outer;
+            }
+        }
     }
 }
 
-/// Does this sub-command open and/or close a compound command?
-fn compound_boundaries(sub_cmd: &str) -> (bool, bool) {
-    let first = sub_cmd.split_whitespace().next().unwrap_or("");
-    let opens = matches!(first, "{" | "if" | "while" | "until" | "for" | "select" | "case")
-        || first.starts_with('(');
-    let closes = matches!(first, "}" | "fi" | "done" | "esac")
-        || (sub_cmd.ends_with(')') && sub_cmd.matches(')').count() > sub_cmd.matches('(').count());
-    (opens, closes)
+/// Skip reserved words and function headers before a command. Returns how
+/// many words to skip, and how many compound commands start there
+/// (including a `for` / `select` / `case` at that point).
+fn leading_syntax<S: AsRef<str>>(words: &[S]) -> (usize, usize) {
+    let mut opens = 0;
+    let mut i = 0;
+    while let Some(word) = words.get(i).map(AsRef::as_ref) {
+        match word {
+            "{" | "if" | "while" | "until" => opens += 1,
+            "!" | "then" | "elif" | "else" | "do" => {}
+            // `time -p` is left for the wrapper parser.
+            "time" if words.get(i + 1).is_none_or(|w| !w.as_ref().starts_with('-')) => {}
+            "function" => i += 1,
+            "for" | "select" | "case" => return (i, opens + 1),
+            w if w.len() > 2 && w.ends_with("()") => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    (i.min(words.len()), opens)
+}
+
+/// Blank a `(( … ))` command: it's arithmetic, so `(( a / b ))` has no
+/// paths. (`$((…))` is part of a word and `for ((…))` is split by `;`.)
+fn blank_arithmetic(sub_cmd: &str) -> String {
+    if let Some(open) = sub_cmd.find("((") {
+        let before: Vec<&str> = sub_cmd[..open].split_whitespace().collect();
+        if leading_syntax(&before).0 == before.len()
+            && !sub_cmd[..open].ends_with('$')
+            && is_arithmetic(sub_cmd, open)
+            && let Some(close) = matching_paren(sub_cmd, open)
+        {
+            return format!("{} {}", &sub_cmd[..open], &sub_cmd[close + 1..]);
+        }
+    }
+    sub_cmd.to_string()
 }
 
 /// Record one extracted path: join it onto the current directory, and
@@ -1546,17 +1634,37 @@ fn placeholder_indices(s: &str) -> Vec<usize> {
     out
 }
 
-/// Commands whose operands are never paths but whose flags take a
-/// delimiter value that often looks like one (`cut -d /`, `awk -F '/'`).
-const DELIMITER_FLAGS: &[(&str, &[&str])] = &[
+/// Flags whose value is text that often looks like a path: delimiters
+/// (`cut -d /`), patterns, messages.
+const TEXT_FLAGS: &[(&str, &[&str])] = &[
     ("cut", &["-d"]),
-    ("awk", &["-F"]),
-    ("gawk", &["-F"]),
     ("sort", &["-t"]),
     ("paste", &["-d"]),
     ("join", &["-t"]),
     ("column", &["-s"]),
+    (
+        "git",
+        &["-m", "-am", "--message", "--grep", "-G", "--author", "--format", "--pretty", "--trailer"],
+    ),
+    ("gh", &["-m", "--message", "-b", "--body", "-t", "--title", "--subject", "--notes", "-q", "--jq"]),
 ];
+
+fn text_flags(cmd_name: &str) -> &'static [&'static str] {
+    TEXT_FLAGS.iter().find(|(c, _)| *c == cmd_name).map_or(&[], |(_, flags)| flags)
+}
+
+/// The path glued to an option of a file command: `-C/etc`,
+/// `--directory=/etc`. Exclusion patterns aren't paths.
+fn option_path<'a>(cmd_name: &str, arg: &'a str) -> Option<&'a str> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, value) = long.split_once('=')?;
+        let is_path = looks_like_path(value) && !name.starts_with("exclude") && !name.starts_with("include");
+        return is_path.then_some(value);
+    }
+    let flag_len = 1 + arg.get(1..)?.chars().next()?.len_utf8();
+    let (flag, value) = arg.split_at(flag_len);
+    (value.starts_with(['/', '~']) && !text_flags(cmd_name).contains(&flag)).then_some(value)
+}
 
 fn extract_paths_from_sub_command(
     sub_cmd: &str,
@@ -1582,11 +1690,19 @@ fn extract_paths_from_sub_command(
         ),
         None => return,
     };
-    if raw_tokens.is_empty() {
-        return;
-    }
+    extract_paths_from_words(&raw_tokens, &stdin_docs, ex, depth, state, feeds);
+}
 
-    // Leading assignments and `sudo` / `env` wrappers.
+/// Analyse one simple command given as (masked, unexpanded) words.
+fn extract_paths_from_words(
+    raw_tokens: &[String],
+    stdin_docs: &[usize],
+    ex: &mut Extraction,
+    depth: usize,
+    state: &mut ShellState,
+    feeds: bool,
+) {
+    // Leading assignments and wrappers (`sudo`, `timeout 5`, …).
     let mut start = 0;
     let mut prefix: Vec<(String, String)> = Vec::new();
     let mut wrapped = false;
@@ -1597,9 +1713,16 @@ fn extract_paths_from_sub_command(
                 prefix.push((name.to_string(), value.to_string()));
             }
             start += 1;
-        } else if t == "sudo" || t == "env" {
+        } else if let Some((wrapper, name_len)) = wrapper_at(&raw_tokens[start..]) {
             wrapped = true;
-            start += 1;
+            let (len, operands) = wrapper.parse_options(&raw_tokens[start + name_len..]);
+            for operand in operands {
+                let operand = expand_vars(&operand, state);
+                if looks_like_path(&operand) {
+                    emit(ex, state, operand, PathContext::UnknownCommandArg);
+                }
+            }
+            start += name_len + len;
         } else {
             break;
         }
@@ -1607,7 +1730,7 @@ fn extract_paths_from_sub_command(
     if start >= raw_tokens.len() {
         // Only assignments: they persist in the shell (`D=/etc; cat $D/x`).
         if !wrapped {
-            for t in &raw_tokens {
+            for t in raw_tokens {
                 match parse_assignment(t) {
                     Some((name, _, true)) => state.mark_unknown(name),
                     Some((name, value, false)) => state.assign(name, value, false),
@@ -1622,7 +1745,7 @@ fn extract_paths_from_sub_command(
     // expands `$D` in `D=x cmd $D` with the old value.
     let raw_args = &raw_tokens[start..];
     let tokens: Vec<String> = raw_args.iter().map(|t| expand_vars(t, state)).collect();
-    let cmd_name = tokens[0].as_str();
+    let cmd_name = command_name(&tokens[0]);
     let args = &tokens[1..];
     let mut found: Vec<(String, PathContext)> = Vec::new();
 
@@ -1707,7 +1830,7 @@ fn extract_paths_from_sub_command(
                 }
                 // Commands on stdin: `bash <<'EOF'`, `sh -s <<< '…'`.
                 ShellInvocation::Script(_) | ShellInvocation::Stdin => {
-                    for idx in &stdin_docs {
+                    for idx in stdin_docs {
                         if let Some(code) = ex.heredocs.get_mut(*idx).and_then(Option::take) {
                             walk(&code, ex, depth + 1, &mut state.child_shell(&prefix), feeds);
                         }
@@ -1759,14 +1882,35 @@ fn extract_paths_from_sub_command(
             }
         }
         cmd if FILE_COMMANDS.contains(&cmd) => {
+            let mut is_text = false;
             for arg in args {
+                if std::mem::replace(&mut is_text, text_flags(cmd).contains(&arg.as_str())) {
+                    continue;
+                }
                 if !arg.starts_with('-') {
                     found.push((arg.clone(), PathContext::FileCommandArg));
+                } else if let Some(path) = option_path(cmd, arg) {
+                    found.push((path.to_string(), PathContext::FileCommandArg));
                 }
             }
         }
+        _ if is_existence_check(&tokens) => {
+            found.extend(
+                unknown_command_args(cmd_name, args)
+                    .into_iter()
+                    .map(|(path, _)| (path, PathContext::ExistenceCheck)),
+            );
+        }
+        "git" => found.extend(git_args(args)),
+        "gh" => found.extend(gh_args(args)),
+        "awk" | "gawk" | "mawk" | "nawk" => found.extend(awk_args(args)),
+        "qalc" | "expr" => found.extend(calculator_args(args)),
+        "ssh" => found.extend(ssh_args(args)),
+        "docker" | "podman" => found.extend(container_args(args)),
+        "kubectl" | "oc" => found.extend(kubectl_args(args)),
         "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack" => {
-            let mut roots = pattern_search_paths(search_syntax(cmd_name), args);
+            let (mut roots, files) = pattern_search_paths(search_syntax(cmd_name), args);
+            found.extend(files.into_iter().map(|f| (f, PathContext::HelperFile)));
             if roots.is_empty() && searches_recursively(cmd_name, args) {
                 roots.push(".".to_string()); // searches the current directory
             }
@@ -1785,7 +1929,22 @@ fn extract_paths_from_sub_command(
             let mut i = expr_start;
             while i < args.len() {
                 let arg = &args[i];
-                if SEARCH_ARG_FLAGS.contains(&arg.as_str()) {
+                if matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    // `-exec CMD … ;` / `-exec CMD … {} +` runs a command.
+                    let from = i + 1;
+                    let mut end = from;
+                    while end < args.len()
+                        && args[end] != ";"
+                        && !(args[end] == "+" && args[end - 1] == "{}")
+                    {
+                        end += 1;
+                    }
+                    let words = &raw_args[1 + from..1 + end];
+                    extract_paths_from_words(words, &[], ex, depth, &mut state.clone(), feeds);
+                    i = end + 1;
+                    continue;
+                }
+                if SEARCH_ARG_FLAGS.contains(&arg.as_str()) || FIND_PATTERN_TESTS.contains(&arg.as_str()) {
                     i += 2;
                     continue;
                 }
@@ -1840,7 +1999,7 @@ fn extract_paths_from_sub_command(
                 // Code on stdin: `python3 - <<'EOF'`, `node <<'EOF'`.
                 let script = args.iter().find(|a| !a.starts_with('-') || *a == "-");
                 if !stdin_docs.is_empty() && script.is_none_or(|s| s == "-") {
-                    for idx in &stdin_docs {
+                    for idx in stdin_docs {
                         let Some(code) = ex.heredocs.get_mut(*idx).and_then(Option::take) else {
                             continue;
                         };
@@ -1863,6 +2022,12 @@ fn extract_paths_from_sub_command(
                         emit(ex, state, raw, ctx);
                     }
                     return;
+                }
+            }
+            // Interpreter options before the script: `--env-file=.env`.
+            for arg in args.iter().take_while(|a| a.starts_with('-')) {
+                if let Some(path) = option_path(cmd, arg) {
+                    found.push((path.to_string(), PathContext::UnknownCommandArg));
                 }
             }
             // Normal exec: first non-flag arg is the script path
@@ -1894,62 +2059,260 @@ fn extract_paths_from_sub_command(
     }
 }
 
-/// Reserved words and grouping that can precede a command.
-const LEADING_SHELL_SYNTAX: &[&str] = &[
-    "!", "{", "(", "((", "if", "then", "elif", "else", "while", "until", "do", "time",
-];
-
-/// Drop leading reserved words and grouping (`then cd /tmp`, `(cd /tmp`,
-/// `do echo …`) so the real command is recognised, and the unbalanced
-/// trailing `)` that closes a subshell (`rm -rf ../etc)`).
+/// Drop leading reserved words (`then cd /tmp`, `do echo …`) so the real
+/// command is recognised.
 fn strip_shell_syntax(mut tokens: Vec<String>) -> Vec<String> {
-    let mut start = 0;
-    while let Some(t) = tokens.get(start) {
-        if LEADING_SHELL_SYNTAX.contains(&t.as_str()) {
-            start += 1;
-            continue;
-        }
-        if t.starts_with('(') {
-            let trimmed = t.trim_start_matches('(').to_string();
-            if trimmed.is_empty() {
-                start += 1;
-                continue;
-            }
-            tokens[start] = trimmed;
-        }
-        break;
-    }
-    tokens.drain(..start);
-    if let Some(last) = tokens.last_mut() {
-        let mut excess = last.matches(')').count().saturating_sub(last.matches('(').count());
-        while excess > 0 && last.ends_with(')') {
-            last.pop();
-            excess -= 1;
-        }
-        if last.is_empty() {
-            tokens.pop();
-        }
-    }
+    let (skip, _) = leading_syntax(&tokens);
+    tokens.drain(..skip);
     tokens
 }
 
-/// Path-like arguments of a command we don't model.
-fn unknown_command_args(cmd_name: &str, args: &[String]) -> Vec<(String, PathContext)> {
-    let delimiter_flags = DELIMITER_FLAGS
+/// A sub-command without its grouping parens.
+struct Groups {
+    text: String,
+    opened: usize,
+    /// Includes parens that close a group from an earlier sub-command.
+    closed: usize,
+}
+
+/// Replace the parens that group commands with spaces.
+///
+/// An unquoted `(` or `)` is a shell operator, never part of a word, but
+/// shlex doesn't know that and would glue it to its neighbour: in
+/// `(rm -rf /) 2>&1` the target would become `/)`.
+///
+/// A `(` that starts a word opens a group. One attached to a word belongs
+/// to it (`f()`, `!(a)`, `$((1+2))`) along with its `)`, except that an
+/// array's `)` (`a=(x y)`) also ends its last element. An unmatched `)`
+/// closes a group opened by an earlier sub-command, or a `case` pattern.
+fn blank_group_parens(sub_cmd: &str) -> Groups {
+    let mut out = String::with_capacity(sub_cmd.len());
+    enum Paren {
+        Group,
+        Array,
+        Word,
+    }
+    let mut open: Vec<Paren> = Vec::new();
+    let (mut opened, mut closed) = (0, 0);
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in sub_cmd.chars() {
+        let mut keep = true;
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => {
+                    let prev = out.chars().next_back();
+                    keep = prev.is_some_and(|p| !p.is_whitespace());
+                    open.push(match prev {
+                        _ if !keep => {
+                            opened += 1;
+                            Paren::Group
+                        }
+                        Some('=') => Paren::Array,
+                        _ => Paren::Word,
+                    });
+                }
+                ')' => match open.pop() {
+                    Some(Paren::Word) => {}
+                    Some(Paren::Array) => keep = false,
+                    Some(Paren::Group) | None => {
+                        keep = false;
+                        closed += 1;
+                    }
+                },
+                _ => {}
+            }
+        }
+        out.push(if keep { c } else { ' ' });
+    }
+    Groups { text: out, opened, closed }
+}
+
+/// A command that runs the command given in its arguments.
+struct Wrapper {
+    /// One word, or a command and subcommand (`uv run`).
+    name: &'static str,
+    /// Short options that take a value (`-n 10`, `-n10`).
+    value_short: &'static str,
+    /// Long options that take a separate value (`--signal KILL`).
+    value_long: &'static [&'static str],
+    /// Operands before the wrapped command (`timeout DURATION cmd`).
+    operands: usize,
+}
+
+const fn wrapper(
+    name: &'static str,
+    value_short: &'static str,
+    value_long: &'static [&'static str],
+    operands: usize,
+) -> Wrapper {
+    Wrapper { name, value_short, value_long, operands }
+}
+
+const WRAPPERS: &[Wrapper] = &[
+    wrapper(
+        "uv run",
+        "pw",
+        &[
+            "--with", "--with-editable", "--with-requirements", "--python", "--project",
+            "--directory", "--extra", "--no-extra", "--group", "--no-group", "--only-group",
+            "--package", "--env-file", "--index", "--default-index", "--index-url",
+            "--extra-index-url", "--find-links", "--cache-dir", "--config-file",
+            "--python-platform",
+        ],
+        0,
+    ),
+    wrapper("poetry run", "CP", &["--directory", "--project"], 0),
+    wrapper("pipenv run", "", &[], 0),
+    wrapper("bundle exec", "", &[], 0),
+    wrapper("npx", "pc", &["--package", "--call"], 0),
+    wrapper("bunx", "p", &["--package"], 0),
+    wrapper("npm exec", "pcw", &["--package", "--call", "--workspace"], 0),
+    wrapper("pnpm exec", "", &[], 0),
+    wrapper(
+        "sudo",
+        "CDghpRrTtUu",
+        &[
+            "--close-from", "--chdir", "--group", "--host", "--prompt", "--chroot", "--role",
+            "--command-timeout", "--type", "--other-user", "--user",
+        ],
+        0,
+    ),
+    wrapper("doas", "Cu", &[], 0),
+    wrapper("env", "CPSu", &["--chdir", "--unset", "--split-string"], 0),
+    wrapper("nohup", "", &[], 0),
+    wrapper("setsid", "", &[], 0),
+    wrapper("timeout", "ks", &["--kill-after", "--signal"], 1),
+    wrapper("gtimeout", "ks", &["--kill-after", "--signal"], 1),
+    wrapper("nice", "n", &["--adjustment"], 0),
+    wrapper("ionice", "cn", &["--class", "--classdata"], 0),
+    wrapper("time", "fo", &["--format", "--output"], 0),
+    wrapper("command", "", &[], 0),
+    wrapper("builtin", "", &[], 0),
+    wrapper("exec", "a", &[], 0),
+    wrapper("stdbuf", "ioe", &["--input", "--output", "--error"], 0),
+    wrapper("caffeinate", "tw", &[], 0),
+    wrapper(
+        "xargs",
+        "adEIJLnPRSs",
+        &[
+            "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+            "--process-slot-var",
+        ],
+        0,
+    ),
+];
+
+/// The wrapper that `words` starts with, if any, and the words its name
+/// spans.
+fn wrapper_at(words: &[String]) -> Option<(&'static Wrapper, usize)> {
+    let name = command_name(words.first()?);
+    // `command -v X` looks X up instead of running it.
+    if name == "command" && words.get(1).is_some_and(|a| a == "-v" || a == "-V") {
+        return None;
+    }
+    WRAPPERS.iter().find_map(|w| match w.name.split_once(' ') {
+        None => (w.name == name).then_some((w, 1)),
+        Some((cmd, sub)) => (cmd == name && words.get(1)? == sub).then_some((w, 2)),
+    })
+}
+
+impl Wrapper {
+    /// Parse the wrapper's own options and operands at the start of
+    /// `args`. Returns how many words they span, and the option values,
+    /// which may be paths (`env -C DIR`, `xargs -a FILE`).
+    fn parse_options(&self, args: &[String]) -> (usize, Vec<String>) {
+        let mut values = Vec::new();
+        let mut i = 0;
+        while let Some(arg) = args.get(i).filter(|a| a.starts_with('-')) {
+            i += 1;
+            if arg == "--" {
+                break;
+            }
+            let takes_next = if arg.starts_with("--") {
+                if let Some((_, value)) = arg.split_once('=') {
+                    values.push(value.to_string());
+                }
+                self.value_long.contains(&arg.as_str())
+            } else if let Some(pos) = arg[1..].find(|c| self.value_short.contains(c)) {
+                // The option letter is ASCII, so its value starts at pos + 2.
+                let glued = &arg[pos + 2..];
+                values.push(glued.to_string());
+                glued.is_empty()
+            } else {
+                false
+            };
+            if takes_next && let Some(value) = args.get(i) {
+                values.push(value.clone());
+                i += 1;
+            }
+        }
+        ((i + self.operands).min(args.len()), values)
+    }
+}
+
+/// Does this command only report whether files or commands exist?
+/// A local script that shares the name (`./test`) doesn't count.
+fn is_existence_check(tokens: &[String]) -> bool {
+    let name = ["/bin/", "/usr/bin/"]
         .iter()
-        .find(|(c, _)| *c == cmd_name)
-        .map_or(&[][..], |(_, flags)| *flags);
+        .find_map(|dir| tokens[0].strip_prefix(dir))
+        .unwrap_or(&tokens[0]);
+    match name {
+        "which" | "type" | "test" | "[" | "[[" => true,
+        // Without `-v` / `-V`, `command` runs its arguments.
+        "command" => tokens.get(1).is_some_and(|a| a == "-v" || a == "-V"),
+        _ => false,
+    }
+}
+
+/// Builtins that change shell state. Only the bare name runs them:
+/// `./export` is some other program.
+const STATE_BUILTINS: &[&str] = &[
+    "cd", "pushd", "popd", "export", "declare", "typeset", "local", "readonly", "unset", "read",
+    "mapfile", "readarray", "eval", "source", ".", "for", "select", "builtin", "command", "exec",
+];
+
+/// The name a command is recognised by: `/bin/bash` → `bash`,
+/// `python3.12` → `python`.
+pub(crate) fn command_name(word: &str) -> &str {
+    let name = match word.rsplit_once('/') {
+        Some((_, base)) if !base.is_empty() && !STATE_BUILTINS.contains(&base) => base,
+        _ => word,
+    };
+    if INLINE_CODE_INTERPRETERS.contains(&name) {
+        return name;
+    }
+    let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if INLINE_CODE_INTERPRETERS.contains(&unversioned) { unversioned } else { name }
+}
+
+/// Path-like arguments of a command we don't model.
+pub(crate) fn unknown_command_args(cmd_name: &str, args: &[String]) -> Vec<(String, PathContext)> {
+    let text_flags = text_flags(cmd_name);
     let mut found = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if delimiter_flags.contains(&arg.as_str()) {
-            i += 2; // `cut -d /`: the value is a delimiter, not a path
+        if text_flags.contains(&arg.as_str()) {
+            i += 2; // `cut -d /`: the value is text, not a path
             continue;
         }
-        if arg.starts_with('-') {
+        if let Some(path) = file_url_path(arg) {
+            found.push((path, PathContext::UnknownCommandArg));
+        } else if arg.starts_with('-') {
             // Check --flag=value patterns for embedded paths
-            if let Some((_flag, value)) = arg.split_once('=')
+            if let Some((flag, value)) = arg.split_once('=')
+                && !text_flags.contains(&flag)
                 && looks_like_path(value)
             {
                 found.push((value.to_string(), PathContext::UnknownCommandArg));
@@ -2052,7 +2415,7 @@ fn shell_invocation(args: &[String]) -> ShellInvocation<'_> {
 /// (the real pattern is then checked as a path), whereas a wrongly listed
 /// one would swallow the pattern and hide a path. Flags with an optional
 /// value (`ag -A [N]`, GNU `grep --color[=WHEN]`) are deliberately absent.
-struct SearchSyntax {
+pub(crate) struct SearchSyntax {
     value_short: &'static str,
     value_long: &'static [&'static str],
     /// Flags meaning "no positional pattern" (the pattern comes from the
@@ -2075,7 +2438,7 @@ const RG_SYNTAX: SearchSyntax = SearchSyntax {
     pattern_long: &["regexp", "file", "files", "type-list"],
 };
 
-const GREP_SYNTAX: SearchSyntax = SearchSyntax {
+pub(crate) const GREP_SYNTAX: SearchSyntax = SearchSyntax {
     value_short: "efmABCdD",
     value_long: &[
         "regexp", "file", "max-count", "after-context", "before-context", "label",
@@ -2112,10 +2475,11 @@ fn search_syntax(cmd: &str) -> &'static SearchSyntax {
     }
 }
 
-/// Path operands of a pattern-first search tool. The first positional
-/// argument is the pattern unless a flag supplied it (or made it
-/// unnecessary).
-fn pattern_search_paths(syntax: &SearchSyntax, args: &[String]) -> Vec<String> {
+/// Path operands of a pattern-first search tool, and the files its flags
+/// read (`-f PATTERNS`). The first positional argument is the pattern
+/// unless a flag supplied it (or made it unnecessary).
+pub(crate) fn pattern_search_paths(syntax: &SearchSyntax, args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
     let mut positional = Vec::new();
     let mut pattern_given = false;
     let mut options_done = false;
@@ -2136,6 +2500,9 @@ fn pattern_search_paths(syntax: &SearchSyntax, args: &[String]) -> Vec<String> {
                 Some((n, _)) => (n, true),
                 None => (long, false),
             };
+            if syntax.value_long.contains(&name) && matches!(name, "file" | "ignore-file" | "exclude-from") {
+                files.extend(long.split_once('=').map(|(_, v)| v.to_string()).or_else(|| args.get(i).cloned()));
+            }
             pattern_given |= syntax.pattern_long.contains(&name);
             if !inline_value && syntax.value_long.contains(&name) {
                 i += 1;
@@ -2146,6 +2513,10 @@ fn pattern_search_paths(syntax: &SearchSyntax, args: &[String]) -> Vec<String> {
         for (k, c) in flags.iter().enumerate() {
             pattern_given |= syntax.pattern_short.contains(*c);
             if syntax.value_short.contains(*c) {
+                if *c == 'f' {
+                    let glued: String = flags[k + 1..].iter().collect();
+                    files.extend(if glued.is_empty() { args.get(i).cloned() } else { Some(glued) });
+                }
                 if k + 1 == flags.len() {
                     i += 1; // value is the next argument
                 }
@@ -2153,11 +2524,10 @@ fn pattern_search_paths(syntax: &SearchSyntax, args: &[String]) -> Vec<String> {
             }
         }
     }
-    if pattern_given {
-        positional
-    } else {
-        positional.into_iter().skip(1).collect()
+    if !pattern_given && !positional.is_empty() {
+        positional.remove(0);
     }
+    (positional, files)
 }
 
 /// Does this search walk directories? `rg` / `ag` / `ack` always do;
@@ -2393,6 +2763,9 @@ fn extract_download_paths(args: &[String], cmd: &str) -> Vec<(String, PathContex
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if let Some(path) = file_url_path(arg.strip_prefix("--url=").unwrap_or(arg)) {
+            out.push((path, PathContext::UploadData));
+        }
         if output_flags.contains(&arg.as_str()) {
             if let Some(path_arg) = args.get(i + 1) {
                 out.push((path_arg.clone(), PathContext::DownloadOutput));
@@ -3179,9 +3552,11 @@ pub struct RedirMatch {
     pub target: String,
 }
 
-/// Find all shell output redirections in `cmd`, respecting single- and
-/// double-quote state. Recognises `>`, `>>`, `2>`, `&>` (and any
-/// `<digit>*>{1,2}` prefix). Skips fd-redirects like `2>&1`.
+/// Find all shell redirections to or from a file in `cmd`, respecting
+/// single- and double-quote state. Recognises `>`, `>>`, `2>`, `&>` (and
+/// any `<digit>*>{1,2}` prefix), and the input forms `<`, `0<` and `<>`.
+/// Skips fd-redirects like `2>&1` and `<&3`, heredocs, here-strings and
+/// process substitutions.
 ///
 /// Returns matches in left-to-right order.
 pub fn find_redirections(cmd: &str) -> Vec<RedirMatch> {
@@ -3235,6 +3610,23 @@ pub fn find_redirections(cmd: &str) -> Vec<RedirMatch> {
                 k += 1;
             }
             Some(k)
+        } else if j < bytes.len() && bytes[j] == b'<' {
+            match bytes.get(j + 1) {
+                Some(b'<') => {
+                    // `<<` / `<<<`: not a file.
+                    while j < bytes.len() && bytes[j] == b'<' {
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                Some(b'(') => {
+                    i = j + 1;
+                    continue;
+                }
+                Some(b'>') => Some(j + 2),
+                _ => Some(j + 1),
+            }
         } else if !had_digit
             && j + 1 < bytes.len()
             && bytes[j] == b'&'

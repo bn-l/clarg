@@ -92,10 +92,16 @@ With `internal_access_only`, every search root counts as a path, so no search ca
 clarg follows the shell's own rules when extracting the paths a command touches:
 
 - **Command boundaries:** `;`, `&&`, `||`, `|`, background `&`, and newlines all separate commands, so every line of a multi-line command is checked. `#` comments, heredoc bodies and here-strings are not treated as commands.
-- **Working directory:** relative paths are resolved from the hook's `cwd`, and `cd` / `pushd` / `popd` are followed through the command (`cd /tmp && rm -rf ../etc` is checked as `/etc`).
-- **Variables:** assignments made earlier in the same command are expanded (`D=/etc; cat $D/passwd`), as are `$PWD` and variables from the environment. Single-quoted `$` is literal.
+- **Working directory:** relative paths are resolved from the hook's `cwd`, and `cd` / `pushd` / `popd` are followed through the command (`cd /tmp && rm -rf ../etc` is checked as `/etc`). A `cd` inside `( … )` ends with the subshell.
+- **Variables:** assignments made earlier in the same command are expanded (`D=/etc; cat $D/passwd`), as are `$PWD` and variables from the environment. `${NAME:-default}` uses the default when `NAME` has no known value. Single-quoted `$` is literal.
+- **Globs:** an unquoted glob is expanded against the disk and every match is checked (`cat .e*` is denied when it matches a blocked `.env`).
+- **Letter case:** ignored when the disk ignores it, so `/ETC/hosts` is `/etc/hosts` on a default macOS disk.
+- **Redirections:** input (`<file`) and output (`>file`) are both checked.
+- **Wrappers:** the command run by `sudo`, `env`, `timeout`, `nohup`, `xargs`, `find -exec`, `uv run`, `npx` and similar is checked as if run directly, and `/bin/bash` or `python3.12` is recognised as `bash` or `python`.
 - **Nested code:** the bodies of `$(…)`, backticks, `<(…)`, `eval`, `bash -c` / `bash -lc`, and heredocs or here-strings fed to a shell (`bash <<'EOF'`) are checked as commands. Heredocs fed to `python3`/`node`/etc. (`python3 - <<'EOF'`) are treated like `python3 -c`.
-- **Operands that aren't paths:** `echo`/`printf`/`tr` text (unless it holds an unquoted glob, or the output is piped on or substituted), `cut -d` / `awk -F` / `sort -t` delimiters, a `sed` script, and the pattern given to `rg` / `grep`.
+- **Operands that aren't paths:** `echo`/`printf`/`tr` text (unless it holds an unquoted glob, or the output is piped on or substituted), `cut -d` / `awk -F` / `sort -t` delimiters, a `sed` or `awk` program, the pattern given to `rg` / `grep` / `git grep` / `find -path`, `git commit -m` messages, `qalc` / `expr` arithmetic, and `gh api` endpoints.
+- **Existence checks:** `which`, `type`, `command -v`, `test` and `[ … ]` may name system paths under `no_system_dirs`, because they don't read or change them. Every other rule still applies.
+- **Commands run elsewhere:** paths in `ssh HOST …`, `docker exec` / `run` and `kubectl exec` commands aren't local, so they're only checked when the command contains something destructive (`rm`, `mv`, `dd`, `chmod`, …). Host paths in `docker run -v` / `--mount` are always checked.
 
 What stays unknowable: the output of a command substitution, variables set by loops or `read`, and the directory after `cd` to such a value.
 

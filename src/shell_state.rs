@@ -6,7 +6,9 @@
 //! starting directory instead of `/tmp`, and `D=/etc; cat $D/passwd`
 //! checks the literal relative path `$D/passwd`.
 
-use crate::bash_analyzer::{SENTINEL_LBRACKET, SENTINEL_QUESTION, SENTINEL_STAR, SUBST_OPEN};
+use crate::bash_analyzer::{
+    SENTINEL_LBRACE, SENTINEL_LBRACKET, SENTINEL_RBRACE, SENTINEL_QUESTION, SENTINEL_STAR, SUBST_OPEN,
+};
 use crate::internalonly::expand_home;
 use std::collections::HashMap;
 use std::path::Path;
@@ -273,7 +275,8 @@ pub fn parse_assignment(token: &str) -> Option<(&str, &str, bool)> {
     is_valid_name(lhs).then_some((lhs, value, false))
 }
 
-/// Expand `$NAME` and `${NAME}` references whose value is known.
+/// Expand `$NAME` and `${NAME}` references whose value is known, and the
+/// default forms `${NAME:-word}`, `${NAME:=word}` and `${NAME:+word}`.
 /// Unknown references are left as written.
 ///
 /// `s` is a masked token: a `$` that was single-quoted or escaped is a
@@ -289,10 +292,9 @@ pub fn expand_vars(s: &str, state: &ShellState) -> String {
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '$'
-            && let Some((name, end)) = var_ref_at(&chars, i)
-            && let Some(value) = state.lookup(&name)
+            && let Some((value, end)) = expand_ref_at(&chars, i, state)
         {
-            out.push_str(&activate_globs(&value));
+            out.push_str(&value);
             i = end;
             continue;
         }
@@ -302,23 +304,60 @@ pub fn expand_vars(s: &str, state: &ShellState) -> String {
     out
 }
 
-/// `$NAME` or `${NAME}` at `chars[i]` → (name, index just past it).
-fn var_ref_at(chars: &[char], i: usize) -> Option<(String, usize)> {
-    match chars.get(i + 1) {
-        Some('{') => {
-            let close = chars[i + 2..].iter().position(|&c| c == '}')? + i + 2;
-            let name: String = chars[i + 2..close].iter().collect();
-            is_valid_name(&name).then_some((name, close + 1))
-        }
-        Some(c) if c.is_ascii_alphabetic() || *c == '_' => {
-            let mut j = i + 1;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                j += 1;
-            }
-            Some((chars[i + 1..j].iter().collect(), j))
-        }
-        _ => None,
+/// Expand the reference at `chars[i]` → (value, index just past it), or
+/// `None` when it can't be resolved.
+///
+/// Inside double quotes the braces are masked (they don't brace-expand),
+/// but `"${NAME}"` is still a reference, so both spellings are accepted.
+fn expand_ref_at(chars: &[char], i: usize, state: &ShellState) -> Option<(String, usize)> {
+    let is_open = |c: char| c == '{' || c == SENTINEL_LBRACE;
+    let is_close = |c: char| c == '}' || c == SENTINEL_RBRACE;
+    let braced = is_open(*chars.get(i + 1)?);
+    let start = i + 1 + braced as usize;
+    let len = chars[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').count();
+    let name: String = chars[start..start + len].iter().collect();
+    if !is_valid_name(&name) {
+        return None;
     }
+    let after = start + len;
+    let known = || state.lookup(&name).map(|v| activate_globs(&v));
+    if !braced {
+        return Some((known()?, after));
+    }
+    if is_close(*chars.get(after)?) {
+        return Some((known()?, after + 1));
+    }
+
+    // `${NAME:-word}` and friends; `word` may hold nested references.
+    let colon = chars[after] == ':';
+    let op = *chars.get(after + colon as usize)?;
+    if !matches!(op, '-' | '=' | '+') {
+        return None;
+    }
+    let word_start = after + colon as usize + 1;
+    let mut depth = 0usize;
+    let mut close = word_start;
+    loop {
+        let c = *chars.get(close)?;
+        if is_close(c) {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        } else if is_open(c) {
+            depth += 1;
+        }
+        close += 1;
+    }
+    let value = known().filter(|v| !(colon && v.is_empty()));
+    let value = match value {
+        Some(v) if op != '+' => v,
+        _ => {
+            let word: String = chars[word_start..close].iter().collect();
+            expand_vars(&word, state)
+        }
+    };
+    Some((value, close + 1))
 }
 
 fn activate_globs(value: &str) -> String {

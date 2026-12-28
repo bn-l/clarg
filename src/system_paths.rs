@@ -1,3 +1,4 @@
+use crate::util::{ignores_case, path_starts_with};
 use std::path::{Component, Path, PathBuf};
 
 /// Curated list of OS-level system directories that should never be
@@ -99,6 +100,8 @@ pub struct SystemPathsRule {
     raw_root: PathBuf,
     /// Canonicalized project root.
     canonical_root: PathBuf,
+    /// The system disk treats `/ETC` as `/etc`.
+    ignore_case: bool,
 }
 
 impl SystemPathsRule {
@@ -113,6 +116,7 @@ impl SystemPathsRule {
             no_system_dirs,
             raw_root: raw_root.to_path_buf(),
             canonical_root: canonical_root.to_path_buf(),
+            ignore_case: ignores_case(Path::new("/usr")),
         }
     }
 
@@ -148,11 +152,21 @@ impl SystemPathsRule {
                     "system_paths: '{}' is inside project root, skipping no_system_dirs",
                     resolved.display()
                 );
-            } else if let Some(reason) = check_no_system_dirs(resolved) {
+            } else if let Some(reason) = check_no_system_dirs(resolved, self.ignore_case) {
                 return Some(reason);
             }
         }
         None
+    }
+
+    /// Check a path that is only tested for existence (`[ -f X ]`): that
+    /// neither reads nor changes it, so `no_system_dirs` doesn't apply.
+    /// A glob still does, since the shell lists the directory.
+    pub fn check_existence(&self, resolved: &Path, unquoted_glob: bool) -> Option<String> {
+        if unquoted_glob {
+            return self.check_with_glob(resolved, true);
+        }
+        self.no_root.then(|| self.check_no_root(resolved, false)).flatten()
     }
 
     fn check_no_root(&self, resolved: &Path, unquoted_glob: bool) -> Option<String> {
@@ -187,20 +201,18 @@ impl SystemPathsRule {
     }
 }
 
-fn check_no_system_dirs(resolved: &Path) -> Option<String> {
+fn check_no_system_dirs(resolved: &Path, ignore_case: bool) -> Option<String> {
     // Allow-list: exceptions win over any matching SYSTEM_DIRS prefix.
     for exc in SYSTEM_DIRS_EXCEPTIONS {
-        let exc_path = Path::new(exc);
-        if resolved == exc_path || resolved.starts_with(exc_path) {
+        if path_starts_with(resolved, Path::new(exc), ignore_case) {
             return None;
         }
     }
     for dir in SYSTEM_DIRS {
-        let dir_path = Path::new(dir);
-        // `starts_with` on `Path` is component-wise, so `/usr2/bin`
+        // `path_starts_with` is component-wise, so `/usr2/bin`
         // does NOT start with `/usr` (it would if we did string
         // `str::starts_with`). This naturally avoids lookalike bugs.
-        if resolved == dir_path || resolved.starts_with(dir_path) {
+        if path_starts_with(resolved, Path::new(dir), ignore_case) {
             return Some(format!(
                 "Blocked by `clarg`: 'no_system_dirs' flag prevents access to system directory '{}' via path '{}'",
                 dir,

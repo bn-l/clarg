@@ -38,6 +38,10 @@ fn input(tool: &str, tool_input: serde_json::Value, cwd: &Path) -> HookInput {
 fn check_bash(cfg: &Config, cases: &[(&str, bool)]) {
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir(tmp.path().join("sub")).unwrap();
+    // Real files for globs to match.
+    for file in [".env", "a.txt", "sub/.env", "sub/b.txt"] {
+        std::fs::write(tmp.path().join(file), "").unwrap();
+    }
     let ruleset = RuleSet::build(cfg, tmp.path()).unwrap();
     let mut failures = Vec::new();
     for (cmd, expect_deny) in cases {
@@ -414,4 +418,386 @@ fn test_pathological_nesting_stays_fast() {
         let _ = clarg::bash_analyzer::extract_paths(&cmd);
     }
     assert!(started.elapsed().as_secs() < 10, "took {:?}", started.elapsed());
+}
+
+// ============================================================================
+// Command shape must not change the verdict
+//
+// Each test crosses ways of writing a command with payloads of known
+// verdict, so a shape is only right if it blocks the dangerous payloads
+// *and* allows the harmless ones.
+// ============================================================================
+
+/// Substitute every payload for `@` in every shape and check them all.
+fn check_shapes(cfg: &Config, shapes: &[&str], payloads: &[(&str, bool)]) {
+    let cases: Vec<(String, bool)> = shapes
+        .iter()
+        .flat_map(|shape| payloads.iter().map(move |(p, verdict)| (shape.replace('@', p), *verdict)))
+        .collect();
+    let cases: Vec<(&str, bool)> = cases.iter().map(|(c, v)| (c.as_str(), *v)).collect();
+    check_bash(cfg, &cases);
+}
+
+#[test]
+fn test_subshell_parens_are_not_part_of_arguments() {
+    let shapes = [
+        "(@)",
+        "( @ )",
+        "(@) 2>&1",
+        "(@)2>&1 | tail -5",
+        "(@) > out.txt",
+        "(@) && ls",
+        "(cd sub && @) 2>&1",
+        "( (@) 2>&1 ) 2>&1",
+        "if (@) 2>&1; then ls; fi",
+        "f() (@) 2>&1",
+    ];
+    check_shapes(&config(false, &[]), &shapes, &[
+        ("rm -rf /", DENY),
+        ("cat /etc/passwd", DENY),
+        ("cat /dev/null", ALLOW),
+        ("cat a.txt", ALLOW),
+    ]);
+    check_shapes(&config(false, &[".env"]), &shapes, &[("cat .env", DENY), ("cat .envrc", ALLOW)]);
+    // Quoted or escaped parens really are part of the name.
+    check_shapes(&config(false, &[".env"]), &["@", "(@) 2>&1"], &[
+        ("cat '.env)'", ALLOW),
+        ("cat .env\\)", ALLOW),
+        ("cat 'notes (1).txt'", ALLOW),
+    ]);
+}
+
+#[test]
+fn test_input_redirections_are_checked_like_output_ones() {
+    let shapes = [
+        "cat <@",
+        "cat < @",
+        "cat 0<@",
+        "<@ cat",
+        "cat <\"@\"",
+        "cat <>@",
+        "(cat <@)",
+        "x=$(<@)",
+        "while read -r l; do echo \"$l\"; done <@",
+        "exec 3<@",
+        "cd sub && cat <../@",
+    ];
+    let relative = [(".env", DENY), ("a.txt", ALLOW)];
+    check_shapes(&config(false, &[".env"]), &shapes, &relative);
+    let absolute = [("/etc/passwd", DENY), ("/dev/null", ALLOW)];
+    check_shapes(&config(false, &[]), &shapes[..10], &absolute);
+    check_shapes(&config(true, &[]), &shapes[..10], &absolute);
+    // `<` forms that don't open a named file.
+    check_bash(&config(true, &[]), &[
+        ("cat <&3", ALLOW),
+        ("exec 3<&-", ALLOW),
+        ("cat <<< /etc/passwd", ALLOW),
+        ("cat <<EOF\n/etc/passwd\nEOF", ALLOW),
+        ("diff <(sort a) <(sort b)", ALLOW),
+        ("while read -r l; do :; done < <(sort a)", ALLOW),
+        ("echo 'a </etc/passwd'", ALLOW),
+    ]);
+}
+
+#[test]
+fn test_command_wrappers_are_transparent() {
+    let shapes = [
+        "@",
+        "sudo @",
+        "sudo -n -u root @",
+        "env @",
+        "env -i A=b @",
+        "/usr/bin/env -u HOME @",
+        "nohup @",
+        "timeout 5 @",
+        "timeout -k 1 --signal=KILL 5s @",
+        "nice -n 10 @",
+        "time -p @",
+        "command @",
+        "exec @",
+        "stdbuf -oL @",
+        "xargs -0 -n 1 @",
+        "nohup timeout 5 nice @",
+        "find . -type f -exec @ \\;",
+    ];
+    check_shapes(&config(false, &[]), &shapes, &[
+        ("bash -c 'rm -rf /*'", DENY),
+        ("/bin/sh -c 'cat /etc/passwd'", DENY),
+        ("cat /etc/passwd", DENY),
+        ("bash -c 'cat a.txt 2>/dev/null'", ALLOW),
+        ("/bin/bash -lc 'ls src'", ALLOW),
+        ("sed -n '/etc/p' a.txt", ALLOW),
+    ]);
+    check_shapes(&config(true, &[]), &shapes, &[("bash -c 'cat /tmp/x'", DENY), ("bash -c 'cat a.txt'", ALLOW)]);
+}
+
+#[test]
+fn test_wrapper_options_are_still_checked() {
+    check_bash(&config(false, &[]), &[
+        ("env -C /etc cat passwd", DENY),
+        ("sudo --chdir=/etc cat passwd", DENY),
+        ("xargs -a /etc/passwd echo", DENY),
+        ("env -C sub cat passwd", ALLOW),
+    ]);
+    // A script that shares a builtin's name is an ordinary command.
+    check_bash(&config(false, &[]), &[("./export /etc/passwd", DENY), ("./export a.txt", ALLOW)]);
+}
+
+// ============================================================================
+// Ways of spelling a path
+// ============================================================================
+
+/// Commands that read the path `@`.
+const READERS: &[&str] = &["cat @", "head -5 @", "cat <@", "(cat @) 2>&1", "timeout 5 cat @", "base64 @"];
+
+#[test]
+fn test_globs_are_checked_by_what_they_match() {
+    check_shapes(&config(false, &[".env"]), READERS, &[
+        (".e*", DENY),
+        (".en?", DENY),
+        (".[e]nv", DENY),
+        ("./.e*", DENY),
+        ("s*/.e*", DENY),
+        // Match nothing blocked: a plain `*` skips dotfiles.
+        ("*", ALLOW),
+        ("*.txt", ALLOW),
+        ("sub/*", ALLOW),
+        (".x*", ALLOW),
+        ("'.e*'", ALLOW),
+    ]);
+    check_shapes(&config(false, &[]), READERS, &[("/et?/hosts", DENY), ("/us*/bin/env", DENY), ("/tm?/x", ALLOW)]);
+}
+
+#[test]
+fn test_parameter_expansion_forms() {
+    check_shapes(&config(false, &[]), READERS, &[
+        ("${CLARG_UNSET:-/etc}/hosts", DENY),
+        ("${CLARG_UNSET-/etc/hosts}", DENY),
+        ("\"${CLARG_UNSET:-/etc}/hosts\"", DENY),
+        ("${CLARG_UNSET:=/etc}/hosts", DENY),
+        ("${CLARG_A:-${CLARG_B:-/etc}}/hosts", DENY),
+        ("${CLARG_UNSET:-sub}/b.txt", ALLOW),
+        ("'${CLARG_UNSET:-/etc}/hosts'", ALLOW),
+    ]);
+    check_shapes(&config(false, &[]), &["D=@; cat \"${D}/x\"", "D=@; cat ${D}/x", "D=@; cat ${D:-sub}/x"], &[
+        ("/etc", DENY),
+        ("sub", ALLOW),
+    ]);
+    // A known value wins over the default.
+    check_bash(&config(false, &[]), &[("D=sub; cat ${D:-/etc}/x", ALLOW)]);
+}
+
+#[test]
+fn test_letter_case_does_not_matter_when_the_filesystem_ignores_it() {
+    // Same file under another spelling, exactly when the disk says so.
+    let folds = Path::new("/USR").exists();
+    check_shapes(&config(false, &[]), READERS, &[("/USR/bin/env", folds), ("/Usr2/x", ALLOW)]);
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("probe"), "").unwrap();
+    let folds = tmp.path().join("PROBE").exists();
+    check_shapes(&config(false, &[".env"]), READERS, &[(".ENV", folds), (".environment", ALLOW)]);
+}
+
+// ============================================================================
+// Subshells don't leak their directory
+// ============================================================================
+
+#[test]
+fn test_cd_in_a_subshell_ends_with_it() {
+    let shapes = ["(cd @); ls ../etc", "(cd @ && ls) 2>&1; ls ../etc", "((cd @); ls); ls ../etc", "if (cd @); then ls ../etc; fi"];
+    // From the project, `../etc` is a harmless sibling, whatever the subshell did.
+    check_shapes(&config(false, &[]), &shapes, &[("/tmp", ALLOW), ("sub", ALLOW)]);
+    check_bash(&config(false, &[]), &[
+        // Still in effect inside it, and after a brace group.
+        ("(cd /tmp; ls; ls ../etc)", DENY),
+        ("(cd /tmp; (cd sub); ls ../etc)", DENY),
+        ("{ cd /tmp; }; ls ../etc", DENY),
+        ("cd /tmp; (cd sub); ls ../etc", DENY),
+        ("(case x in a) cd /tmp;; esac; cd /tmp; ls ../etc)", DENY),
+    ]);
+    // `../` escapes the project again once the subshell is over.
+    check_bash(&config(true, &[]), &[("(cd sub && ls ..); ls", ALLOW), ("(cd sub && ls ..); ls ..", DENY)]);
+}
+
+#[test]
+fn test_text_after_a_finished_group_is_only_text() {
+    check_shapes(&config(false, &[]), &["(@); echo /", "{ @; }; echo /", "if @; then @; fi; echo /", "f() { @; }; echo /"], &[
+        ("ls", ALLOW),
+        ("cat /etc/hosts", DENY),
+    ]);
+    check_bash(&config(false, &[]), &[
+        ("if a; then for x in y; do ls; done; echo /; fi | xargs rm", DENY),
+        ("(f() { ls; }; echo /) | xargs rm", DENY),
+    ]);
+}
+
+// ============================================================================
+// Paths carried by options, URLs and inline code
+// ============================================================================
+
+#[test]
+fn test_paths_glued_to_options() {
+    check_shapes(
+        &config(false, &[]),
+        &[
+            "tar -C@ -czf a.tgz .",
+            "tar --directory=@ -czf a.tgz .",
+            "cp -t@ a.txt",
+            "cp --target-directory=@ a.txt",
+            "rg -f @/x src",
+            "rg -f@/x src",
+            "grep --file=@/x a.txt",
+            "node --env-file=@/x a.js",
+            "docker run -v @:/data img ls",
+            "docker run --volume=@:/data img ls",
+            "docker run --mount type=bind,src=@,dst=/data img",
+        ],
+        &[("/etc", DENY), ("/usr/x", DENY), ("/tmp/x", ALLOW)],
+    );
+    check_bash(&config(false, &[]), &[
+        ("sort -t / -k2 a.txt", ALLOW),
+        ("sort -t/ -k2 a.txt", ALLOW),
+        ("rsync -a --exclude=/etc/x sub/ out/", ALLOW),
+        ("rg -e /etc src", ALLOW),
+    ]);
+}
+
+#[test]
+fn test_file_urls_are_paths() {
+    check_shapes(&config(false, &[]), &["curl @", "curl -s '@' -o out", "curl --url @", "git clone @"], &[
+        ("file:///etc/passwd", DENY),
+        ("file://localhost/etc/passwd", DENY),
+        ("FILE:///%65tc/passwd", DENY),
+        ("file:///tmp/x", ALLOW),
+        ("https://example.com/etc/passwd", ALLOW),
+    ]);
+}
+
+#[test]
+fn test_inline_code_is_found_behind_versions_and_runners() {
+    let shapes = [
+        "python3 -c '@'",
+        "python3.12 -c '@'",
+        ".venv/bin/python -c '@'",
+        "uv run python -c '@'",
+        "uv run --with requests --no-project python3 -c '@'",
+        "poetry run python -c '@'",
+        "uv run python - <<'EOF'\n@\nEOF",
+    ];
+    check_shapes(&config(false, &[".env", "credentials.json"]), &shapes, &[
+        ("open(\"/etc/passwd\")", DENY),
+        ("open(\".env\")", DENY),
+        ("open(\"sub/credentials.json\")", DENY),
+        ("open(\"a.txt\")", ALLOW),
+        ("print(\"x.env.y\")", ALLOW),
+        ("print(10 / 2)", ALLOW),
+    ]);
+}
+
+// ============================================================================
+// Arguments that aren't local paths
+// ============================================================================
+
+#[test]
+fn test_arithmetic_is_not_the_filesystem_root() {
+    check_bash(&config(false, &[]), &[
+        ("qalc 10 / 2", ALLOW),
+        ("qalc '10 / 2'", ALLOW),
+        ("x=$(expr 10 / 2)", ALLOW),
+        ("if (( a / b > 2 )); then ls; fi", ALLOW),
+        ("qalc -f /etc/passwd", DENY),
+        ("qalc 1 / 2; ls /", DENY),
+        ("expr 1 + /*", DENY),
+        ("(( a / b )); ls /", DENY),
+        ("((ls /) )", DENY),
+    ]);
+}
+
+#[test]
+fn test_patterns_messages_and_programs_are_text() {
+    check_shapes(
+        &config(false, &[]),
+        &[
+            "git commit -m '@ parsing'",
+            "git commit -am '@'",
+            "git commit --message='@'",
+            "git log --grep '@'",
+            "git grep -n '@'",
+            "git grep '@' -- src",
+            "gh pr create --title '@' --body '@ x'",
+            "awk '@/ {print}' a.txt",
+            "awk -F: '@/{print $1}' a.txt",
+            "find . -path '@/*'",
+            "find . -not -path '@/*' -name x",
+        ],
+        &[("/etc", ALLOW), ("/usr/bin", ALLOW)],
+    );
+    check_bash(&config(false, &[]), &[
+        ("git -C /etc commit -m x", DENY),
+        ("git commit -F /etc/passwd", DENY),
+        ("git grep x -- /etc", DENY),
+        ("git diff --no-index a.txt /etc/passwd", DENY),
+        ("gh pr create --body-file /etc/passwd", DENY),
+        ("awk '{print}' /etc/passwd", DENY),
+        ("awk -f /etc/x a.txt", DENY),
+        ("awk -f prog.awk /etc/passwd", DENY),
+        ("awk 'BEGIN { while ((getline l < \"/etc/passwd\") > 0) print l }'", DENY),
+        ("awk '{ print > \"/etc/x\" }' a.txt", DENY),
+        ("find . -newer /etc/passwd", DENY),
+        ("find /etc -path '*x*'", DENY),
+    ]);
+    check_bash(&config(false, &[".env"]), &[("awk 1 .env", DENY), ("git show HEAD -- .env", DENY)]);
+}
+
+#[test]
+fn test_paths_on_another_machine_are_not_local() {
+    let shapes = [
+        "ssh host @",
+        "ssh -p 22 -o A=b -l me host @",
+        "docker exec c @",
+        "docker exec -it -w /usr/src -e A=b c @",
+        "docker run --rm -w /usr/src/app --name x img @",
+        "docker compose exec -T web @",
+        "kubectl exec -n ns pod -- @",
+    ];
+    check_shapes(&config(false, &[]), &shapes, &[
+        ("cat /etc/hosts", ALLOW),
+        ("ls /", ALLOW),
+        // Too destructive to wave through anywhere.
+        ("rm -rf /", DENY),
+        ("sudo rm -rf /etc", DENY),
+        // Redirections happen on this machine.
+        ("cat x > /etc/hosts", DENY),
+    ]);
+    check_bash(&config(false, &[]), &[
+        ("ssh localhost cat /etc/passwd", DENY),
+        ("ssh -i /etc/key host ls", DENY),
+        ("docker run --env-file /etc/x img", DENY),
+        ("docker cp c:/etc/hosts /etc/hosts", DENY),
+        ("docker build -f /etc/Dockerfile .", DENY),
+        ("gh api /", ALLOW),
+        ("gh api /etc/x --jq '.a'", ALLOW),
+        ("gh api /x --input /etc/passwd", DENY),
+        ("gh api /x -F body=@/etc/passwd", DENY),
+    ]);
+}
+
+#[test]
+fn test_existence_checks_may_name_system_paths() {
+    let checks = [
+        "which @", "which -a @", "/usr/bin/which @", "type @", "command -v @", "command -V @",
+        "test -f @", "[ -x @ ]", "[[ -e @ ]]", "[ ! -d @ ] || ls", "if [ -r @ ]; then ls; fi",
+    ];
+    let system = [("/usr/bin/env", ALLOW), ("/etc/hosts", ALLOW)];
+    check_shapes(&config(false, &[]), &checks, &system);
+    // Only `no_system_dirs` is relaxed.
+    check_shapes(&config(false, &[]), &checks, &[("/", DENY), ("/*", DENY), ("/etc/*", DENY)]);
+    check_shapes(&config(true, &[]), &checks, &[("/usr/bin/env", DENY)]);
+    check_shapes(&config(false, &[".env"]), &checks, &[(".env", DENY)]);
+    // Only the check itself: not what runs next to it, nor lookalikes.
+    let others = [
+        "[ -f @ ] && cat @", "[ -n \"$(cat @)\" ]", "[ -f a.txt ] > @", "which ls; cat @",
+        "./test @", "bin/which @", "command cat @",
+    ];
+    check_shapes(&config(false, &[]), &others, &[("/etc/hosts", DENY), ("a.txt", ALLOW)]);
 }
